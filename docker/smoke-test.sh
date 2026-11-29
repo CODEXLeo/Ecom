@@ -44,4 +44,4 @@ case "$status" in
     *) echo "Registering ${USER_EMAIL} failed with HTTP ${status}. See: docker compose logs user-service" >&2; exit 1 ;;
 esac
 
-API_GATEWAY_URL="$GATEWAY" ./test-full-system-e2e.sh
+API_GATEWAY_URL="$GATEWAY" bash ./test-full-system-e2e.sh
