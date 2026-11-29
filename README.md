@@ -119,16 +119,24 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 | Service | Tests |
 |---|---|
 | `identity-service` | about 140: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
+| `order-service` | 10 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below) |
 | other services | the generated context-load test only |
 
-The order and payment logic has no automated unit or integration tests yet.
+`OrderServiceImplTest` mocks the product, inventory and payment clients and the idempotency store. The `Order` entity, the mapper and the JSON mapper are real, and the repository is an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
+
+- COD; online payment success; replay of a completed key
+- payment declined (order cancelled, stock released); reservation rejected for a later item (earlier reservations released)
+- authorization timeout and capture timeout (outcome unknown, so nothing is cancelled, released or refunded); retry after an authorization timeout (the same order is resumed with the same payment key, with no second reservation)
+- stock commit failing after capture (refund attempted, reconciliation error), including when the refund also fails
+
+To check that the tests catch real mistakes, three deliberate bugs were put into the service in turn: compensating on an unknown outcome, skipping the stock release on a decline, and skipping the refund. Each one made the matching tests fail. The payment service and the inventory side in product-service have no unit tests yet.
 
 End to end: `docker/smoke-test.sh` starts from an empty database and runs `test-full-system-e2e.sh` through the gateway: 32 checks, covering login and gateway cookies, role boundaries, a full checkout (order `CONFIRMED`, payment `CAPTURED`, stock reduced), idempotent replay and key conflict, internal APIs blocked at the gateway, and order lifecycle rules. All 32 pass against the Docker setup (2026-11-29).
 
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: automated tests for the order flow (each payment outcome) and the inventory reservations; CI; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
+- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; CI; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
 
 ## Licence
 
