@@ -86,9 +86,31 @@ Order states: `PENDING`, `PLACED`, `CONFIRMED`, `PROCESSING`, `SHIPPED`, `DELIVE
 
 ## Running it locally
 
-The services need Java 25, MySQL, TLS keystores and truststores for mutual TLS, and the environment variables used in `config-repo/` (database credentials, keystore paths and passwords, the JWT key path, service URLs). Start order: `discovery-server`, `config-server`, then the four services, then `api-gateway`. Each service runs with `./mvnw spring-boot:run` from its folder.
+With Docker Desktop (give it at least 6 GB of memory: seven JVMs and MySQL):
 
-The config server (`http://localhost:8000/config-server`) reads a separate configuration repository over SSH, with the key in `CONFIG_SERVER_GIT_PRIVATE_KEY`; `config-repo/` in this repository holds the same files.
+```bash
+cp .env.example .env        # development passwords and the test accounts
+docker compose up --build   # the first build downloads Maven dependencies and takes several minutes
+```
+
+In a second terminal, once the services are up:
+
+```bash
+docker/smoke-test.sh        # waits for the gateway, registers the test user, runs the full end-to-end test
+```
+
+The gateway is at `https://localhost:8442`; Eureka's dashboard at `http://localhost:8761`. The system uses a development certificate authority generated on first start, so clients must trust it or skip verification (`curl -k`).
+
+What `docker compose up` does:
+
+- **certs**: a one-off container generates a development certificate authority, one certificate per service (CN = service name, valid for the container name and `localhost`), a truststore and the RS256 key pair for JWTs, into a Docker volume. `docker compose down -v` removes them, and the database, for a clean start.
+- **mysql**: one MySQL 8.4 server with a database per service.
+- **config-server**: serves the files in `config-repo/` (Spring Cloud Config's `native` mode) instead of the separate configuration repository it reads over SSH outside Docker.
+- **discovery-server**, then the four services with the `dev` profile, then **api-gateway**. Every JVM trusts the development CA, as `mkcert -install` does on a developer machine.
+
+`identity-service` is not part of the compose setup (see [Status](#status-and-roadmap)).
+
+Without Docker, each service runs with `./mvnw spring-boot:run` from its folder, given MySQL, TLS keystores and the environment variables listed in `config-repo/`; the config server then reads the separate configuration repository over SSH, with the key in `CONFIG_SERVER_GIT_PRIVATE_KEY`.
 
 Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the root for the whole system, and one per service (`user-service/test-auth.sh`, `order-service/test-order-service.sh`, ...). They read the test accounts' credentials from environment variables.
 
@@ -99,12 +121,14 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 | `identity-service` | about 140: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
 | other services | the generated context-load test only |
 
-The order and payment logic has no automated tests yet.
+The order and payment logic has no automated unit or integration tests yet.
+
+End to end: `docker/smoke-test.sh` starts from an empty database and runs `test-full-system-e2e.sh` through the gateway: 32 checks, covering login and gateway cookies, role boundaries, a full checkout (order `CONFIRMED`, payment `CAPTURED`, stock reduced), idempotent replay and key conflict, internal APIs blocked at the gateway, and order lifecycle rules. All 32 pass against the Docker setup (2026-11-29).
 
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: Docker Compose with generated development certificates, so the whole system starts with one command; automated tests for the order flow (each payment outcome) and the inventory reservations; CI; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
+- Next: automated tests for the order flow (each payment outcome) and the inventory reservations; CI; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
 
 ## Licence
 

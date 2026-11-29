@@ -1,0 +1,217 @@
+# The whole system with one command:  docker compose up --build
+# Copy .env.example to .env first. Development setup only: generated certificates, mock payment provider.
+
+x-java-service: &java-service
+  restart: on-failure
+  volumes:
+    - certs:/certs:ro
+
+x-common-env: &common-env
+  SPRING_PROFILES_ACTIVE: dev
+  # Overrides the localhost address in each service's application.properties.
+  SPRING_CONFIG_IMPORT: configserver:http://config-server:8000/config-server
+  EUREKA_DEFAULT_ZONE: http://discovery-server:8761/eureka/
+  JWT_ISSUER: user-service
+  TLS_KEYSTORE_PASSWORD: ${CERT_PASSWORD}
+  TLS_TRUSTSTORE_PATH: /certs/truststore.p12
+  TLS_TRUSTSTORE_PASSWORD: ${CERT_PASSWORD}
+  # Every JVM trusts the development CA, as `mkcert -install` does on a developer machine.
+  # payment-service relies on this to verify client certificates.
+  JAVA_TOOL_OPTIONS: >-
+    -Xmx512m
+    -Djavax.net.ssl.trustStore=/certs/truststore.p12
+    -Djavax.net.ssl.trustStorePassword=${CERT_PASSWORD}
+    -Djavax.net.ssl.trustStoreType=PKCS12
+
+x-depends-infra: &depends-infra
+  certs:
+    condition: service_completed_successfully
+  mysql:
+    condition: service_healthy
+  config-server:
+    condition: service_healthy
+  discovery-server:
+    condition: service_healthy
+
+services:
+
+  certs:
+    image: eclipse-temurin:25-jdk-alpine
+    environment:
+      CERT_PASSWORD: ${CERT_PASSWORD:?Set CERT_PASSWORD in .env}
+    volumes:
+      - certs:/certs
+      - ./docker/certs/generate.sh:/scripts/generate.sh:ro
+    # sed strips Windows line endings in case the checkout converted the script.
+    command: ["sh", "-c", "apk add --no-cache openssl >/dev/null && sed 's/\\r$$//' /scripts/generate.sh > /tmp/generate.sh && sh /tmp/generate.sh"]
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_USER: ecom
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  config-server:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: config-server }
+    environment:
+      # Serve the files in config-repo/ instead of the private configuration repository over SSH.
+      SPRING_PROFILES_ACTIVE: native
+      SPRING_CLOUD_CONFIG_SERVER_NATIVE_SEARCH_LOCATIONS: file:/config-repo
+      # The git settings for the SSH repository are still validated with the native profile:
+      # the private key only for an SSH URI with ignore-local-ssh-settings, the known-hosts file
+      # whenever it is set. A non-SSH URI and an existing file satisfy both; git itself is not used.
+      SPRING_CLOUD_CONFIG_SERVER_GIT_URI: file:/config-repo
+      SPRING_CLOUD_CONFIG_SERVER_GIT_IGNORE_LOCAL_SSH_SETTINGS: "false"
+      SPRING_CLOUD_CONFIG_SERVER_GIT_KNOWN_HOSTS_FILE: /dev/null
+      CONFIG_SERVER_GIT_PRIVATE_KEY: ""
+      JAVA_TOOL_OPTIONS: -Xmx256m
+    volumes:
+      - ./config-repo:/config-repo:ro
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  discovery-server:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: discovery-server }
+    environment:
+      JAVA_TOOL_OPTIONS: -Xmx256m
+    ports:
+      - "8761:8761"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8761"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  user-service:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: user-service }
+    depends_on: *depends-infra
+    environment:
+      <<: *common-env
+      EUREKA_INSTANCE_HOSTNAME: user-service
+      TLS_KEYSTORE_PATH: /certs/user-service.p12
+      DB_URL: jdbc:mysql://mysql:3306/ecom_users?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      DB_USERNAME: ecom
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_PRIVATE_KEY_PATH: /certs/jwt-private.pem
+      JWT_PUBLIC_KEY_PATH: /certs/jwt-public.pem
+      BOOTSTRAP_ADMIN_ENABLED: "true"
+      BOOTSTRAP_ADMIN_EMAIL: ${ADMIN_EMAIL:?Set ADMIN_EMAIL in .env}
+      BOOTSTRAP_ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+
+  product-service:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: product-service }
+    depends_on: *depends-infra
+    environment:
+      <<: *common-env
+      EUREKA_INSTANCE_HOSTNAME: product-service
+      TLS_KEYSTORE_PATH: /certs/product-service.p12
+      PRODUCT_DB_URL: jdbc:mysql://mysql:3306/ecom_products?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      PRODUCT_DB_USERNAME: ecom
+      PRODUCT_DB_PASSWORD: ${DB_PASSWORD}
+      PRODUCT_JWT_PUBLIC_KEY_PATH: /certs/jwt-public.pem
+
+  payment-service:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: payment-service }
+    depends_on: *depends-infra
+    environment:
+      <<: *common-env
+      EUREKA_INSTANCE_HOSTNAME: payment-service
+      TLS_KEYSTORE_PATH: /certs/payment-service.p12
+      TLS_CLIENT_KEYSTORE_PATH: /certs/payment-service.p12
+      TLS_CLIENT_KEYSTORE_PASSWORD: ${CERT_PASSWORD}
+      PAYMENT_DB_URL: jdbc:mysql://mysql:3306/ecom_payments?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      PAYMENT_DB_USERNAME: ecom
+      PAYMENT_DB_PASSWORD: ${DB_PASSWORD}
+      PAYMENT_JWT_PUBLIC_KEY_PATH: /certs/jwt-public.pem
+      PAYMENT_PROVIDER_MOCK_ENABLED: "true"
+
+  order-service:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: order-service }
+    depends_on:
+      <<: *depends-infra
+      product-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+    environment:
+      <<: *common-env
+      EUREKA_INSTANCE_HOSTNAME: order-service
+      TLS_KEYSTORE_PATH: /certs/order-service.p12
+      # The client certificate's CN, order-service, is the identity inventory and payment accept.
+      TLS_CLIENT_KEYSTORE_PATH: /certs/order-service.p12
+      TLS_CLIENT_KEYSTORE_PASSWORD: ${CERT_PASSWORD}
+      ORDER_DB_URL: jdbc:mysql://mysql:3306/ecom_orders?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      ORDER_DB_USERNAME: ecom
+      ORDER_DB_PASSWORD: ${DB_PASSWORD}
+      ORDER_JWT_PUBLIC_KEY_PATH: /certs/jwt-public.pem
+      PRODUCT_SERVICE_BASE_URL: https://product-service:8444
+      PAYMENT_SERVICE_BASE_URL: https://payment-service:8446
+
+  api-gateway:
+    <<: *java-service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args: { SERVICE: api-gateway }
+    depends_on:
+      <<: *depends-infra
+      user-service:
+        condition: service_started
+      product-service:
+        condition: service_started
+      order-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+    environment:
+      <<: *common-env
+      EUREKA_INSTANCE_HOSTNAME: api-gateway
+      # The gateway reads these as Spring resources, so they need the file: prefix.
+      GATEWAY_TLS_KEYSTORE_PATH: file:/certs/api-gateway.p12
+      GATEWAY_TLS_KEYSTORE_PASSWORD: ${CERT_PASSWORD}
+      MKCERT_CA: file:/certs/ca.pem
+      GATEWAY_JWT_PUBLIC_KEY_PATH: /certs/jwt-public.pem
+    ports:
+      - "8442:8442"
+
+volumes:
+  certs:
+  mysql-data:

@@ -1,0 +1,6 @@
+# Shell scripts and Docker files run inside Linux containers: keep Unix line endings on every checkout.
+*.sh text eol=lf
+docker/** text eol=lf
+docker-compose.yml text eol=lf
+mvnw text eol=lf
+*.cmd text eol=crlf
