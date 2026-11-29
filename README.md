@@ -118,7 +118,7 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 
 | Service | Tests |
 |---|---|
-| `identity-service` | about 140: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
+| `identity-service` | 135: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
 | `order-service` | 10 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below) |
 | other services | the generated context-load test only |
 
