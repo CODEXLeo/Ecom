@@ -1,5 +1,7 @@
 # Ecom
 
+[![CI](https://github.com/CODEXLeo/Ecom/actions/workflows/ci.yml/badge.svg)](https://github.com/CODEXLeo/Ecom/actions/workflows/ci.yml)
+
 **An e-commerce backend as Spring Boot microservices, built around one hard problem: taking an order and a payment across services without double charging, overselling, or losing track of money when a call times out.**
 
 Java 25 · Spring Boot 4.1 · Spring Cloud 2025.1 (Gateway, Eureka, Config Server, OpenFeign) · Spring Security (OAuth2 resource server, RS256 JWT) · MySQL · mutual TLS between services
@@ -120,7 +122,7 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 |---|---|
 | `identity-service` | 135: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
 | `order-service` | 10 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below) |
-| other services | the generated context-load test only |
+| other services | none yet; their startup is covered by the end-to-end run below |
 
 `OrderServiceImplTest` mocks the product, inventory and payment clients and the idempotency store. The `Order` entity, the mapper and the JSON mapper are real, and the repository is an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
 
@@ -133,10 +135,12 @@ To check that the tests catch real mistakes, three deliberate bugs were put into
 
 End to end: `docker/smoke-test.sh` starts from an empty database and runs `test-full-system-e2e.sh` through the gateway: 32 checks, covering login and gateway cookies, role boundaries, a full checkout (order `CONFIRMED`, payment `CAPTURED`, stock reduced), idempotent replay and key conflict, internal APIs blocked at the gateway, and order lifecycle rules. All 32 pass against the Docker setup (2026-11-29).
 
+CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds and tests each service with JDK 25, then starts the whole system with `docker compose` on the runner and runs the same 32-check end-to-end test.
+
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; CI; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
+- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
 
 ## Licence
 
