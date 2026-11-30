@@ -10,8 +10,8 @@
 2. **Approach.** Authorize, then capture. Stock is reserved first, the payment is captured only after that, and the stock is committed last. Every call carries an idempotency key derived from the order, so a retry repeats the same operation instead of a new one.
 3. **The rule that shapes everything.** A *known* failure is undone; an *unknown* outcome is not. A decline cancels the order and releases the stock. A timeout leaves the order as it is, for a retry or for reconciliation, because releasing stock that was paid for is worse than holding it.
 4. **Security.** RS256 JWTs in `__Host-` cookies with CSRF protection, checked at the gateway and again in every service. Service-to-service calls use mutual TLS, and the internal endpoints (reserve stock, authorize payment) accept only the order service's certificate.
-5. **Proof.** 10 unit tests, one per payment and stock outcome, each checking the final state, which compensations ran and which must not. To show the tests catch real mistakes I planted three bugs, and each made the matching tests fail. CI then builds every service and runs the full system on a clean Linux machine.
-6. **Honesty.** Making it reproducible found three bugs that never showed on my laptop, and checking these notes against the code found a design flaw in how two timeouts interact. Both are below.
+5. **Proof.** 11 unit tests, one per payment and stock outcome, each checking the final state, which compensations ran and which must not. To show the tests catch real mistakes I planted three bugs, and each made the matching tests fail. CI then builds every service and runs the full system on a clean Linux machine.
+6. **Honesty.** Making it reproducible found three bugs that never showed on my laptop, and checking these notes against the code found a design flaw in how two timeouts interact. I proved it with a test, fixed it, and the test now guards it in CI. All four are below.
 
 ## Numbers
 
@@ -20,11 +20,11 @@
 | Stack | Java 25, Spring Boot 4.1, Spring Cloud 2025.1 (Gateway, Config, Eureka, OpenFeign), MySQL 8.4, Flyway |
 | Services | gateway, user, product (with inventory), order, payment; config server; discovery server |
 | Size (main classes) | order 80, user 52, payment 51, product 35, gateway 5 |
-| Tests | order: 10 checkout-outcome unit tests; identity-service (the earlier auth service): 135; end to end: 32 checks |
+| Tests | order: 11 checkout-outcome unit tests and a cross-service timing guard; identity-service (the earlier auth service): 135; end to end: 32 checks |
 | CI | GitHub Actions: build and test every service on JDK 25, then `docker compose up` and the 32 checks from an empty database |
 | Timeouts (dev) | product: connect 5 s, read 10 s; payment: connect 5 s, read 15 s; gateway response 30 s |
 | Reservations | held 10 minutes; an expiry job runs every 60 s and returns expired stock |
-| Idempotency | keys up to 128 characters; records kept 15 minutes |
+| Idempotency | keys up to 128 characters; an unfinished attempt blocks retries for 5 minutes; a finished one is replayed indefinitely |
 
 ## Walkthrough for a screen share
 
@@ -44,7 +44,7 @@ Yes, for a shop this size a modular monolith would be simpler and faster, and I 
 It is easier to follow, test and debug: one request, one thread, every outcome handled in one place you can read top to bottom. The cost is that a slow payment provider holds the request, up to the 15-second read timeout, and the order service's availability depends on payment and product being up. With events and an outbox, the order would be accepted at once and finished asynchronously. That is the next step at scale; the idempotency keys and the state machine on `Order` are what an event-driven version would need anyway.
 
 **What happens if the payment call times out?**
-The order stays `PLACED` with payment `PENDING`, the stock stays reserved, and the client gets 503. The authorization may or may not have happened, so the service does not guess. Releasing the stock could sell goods that were paid for; cancelling could abandon a real charge. A retry with the same `Idempotency-Key` derives the same order ID, finds the saved order and resumes it, re-sending the authorization with the same payment key. The payment service derives the payment ID from that key and keeps one payment per order, so the repeat finds the existing payment instead of charging again. One detail: the idempotency record of the failed attempt stays `IN_PROGRESS` until it expires, so a retry in the first 15 minutes gets 409 "already being processed"; after that it takes the record over and resumes. See the weaknesses for what that interacts with.
+The order stays `PLACED` with payment `PENDING`, the stock stays reserved, and the client gets 503. The authorization may or may not have happened, so the service does not guess. Releasing the stock could sell goods that were paid for; cancelling could abandon a real charge. A retry with the same `Idempotency-Key` derives the same order ID, finds the saved order and resumes it, re-sending the authorization with the same payment key. The payment service derives the payment ID from that key and keeps one payment per order, so the repeat finds the existing payment instead of charging again. One detail: the idempotency record of the failed attempt stays `IN_PROGRESS` until it expires, so a retry in the first 5 minutes gets 409 "already being processed"; after that it takes the record over and resumes. That window has to be shorter than the 10-minute stock reservation, which is the fourth bug story below.
 
 **How do you prevent a double charge?**
 Three layers. The client sends an `Idempotency-Key`; the order service stores the key with a hash of the request, returns the stored response for a repeat, and rejects the same key with a different body. The order ID is derived from user and key (`UUID.nameUUIDFromBytes`), so a retry finds the same order rather than creating a second. Every call to payment and inventory uses a key derived from the order and the operation (`order:<id>:payment:authorize`), so the order service's own retries are safe too. And the payment service derives the payment ID from that key and allows one payment per order, so even a repeat after its own idempotency record has expired finds the same payment.
@@ -79,20 +79,24 @@ Three, all found by making the project run anywhere other than my laptop:
 - **A 90-second blind spot in service discovery.** On a cold start the first checkout failed with 503 although product-service was up: the gateway could reach it, the order service could not. Three caches sit between a new instance and its callers (Eureka's read-only response cache, the client's registry copy, the load balancer's cache), about 30 seconds each. The same checks passed 40 minutes later, which confirmed it. Shorter caches in the Docker profile fixed it.
 - **Linux CI and the executable bit.** The end-to-end job failed with exit code 126 right after the system came up. Git stored every script as mode 644; Git Bash on Windows ignores that, Linux does not. Anyone cloning on Linux or a Mac would have hit it.
 
+And one I found by reading my own configuration:
+- **Two timeouts in the wrong order.** Stock reservations were held 10 minutes; a failed attempt's idempotency record blocked retries for 15. So after a payment timeout, by the time a retry was allowed to resume the order, product-service had already returned its stock: recovery captured the money, could not commit the stock, refunded, and failed the order. Nothing was lost, but that order could never succeed. The settings live in two different services, so no single test could see both. I wrote `TimeoutOrderingTest`, which reads both from `config-repo` and failed on the old values with a message naming the two settings, then shortened the window to 5 minutes. A unit test shows what the guard prevents: a retry whose reservations have expired ends in capture, refund and a reconciliation error.
+
 **Why is `PaymentServiceImpl` still about 1,200 lines?**
 Because it has no unit tests yet. I split `OrderServiceImpl` only after the outcome tests were in place and proven to catch bugs; splitting the payment service without that net would be a refactor I could not check. Tests first, then the split.
 
 **What would you do next?**
-- Fix the timeout ordering below, and add a reconciliation job that finds orders stuck in `PLACED` and resolves them against the payment service.
+- A reconciliation job that finds orders stuck in `PLACED` and resolves them against the payment service.
+- In recovery, commit the stock before capturing, so expired stock leads to a free void instead of a refund.
 - Unit tests for the payment service and the inventory reservations, then split `PaymentServiceImpl`.
 - A Testcontainers integration test for the order flow against real MySQL.
 - An outbox with events, so a slow payment provider no longer holds the request; a circuit breaker on the payment client in the meantime.
 
 ## Known weaknesses (say them before they are found)
 
-- **Two timeouts are in the wrong order.** A reservation is held 10 minutes; a failed attempt's idempotency record blocks retries for 15. So when an online payment times out, by the time a retry is allowed to resume the order, the expiry job has already returned the stock. Recovery then authorizes and captures, fails to commit the expired reservations, refunds, and ends with "requires reconciliation". No money is lost, but that order cannot succeed. I found this by reading the configuration while writing these notes, not in a run. Fixes: make the in-progress window shorter than the reservation, check the reservations before capturing during recovery, or re-reserve.
+- **The timeout fix narrows the problem; it does not remove it.** The 5-minute window guarantees a retry *can* arrive before the stock expires, but a client that retries after 10 minutes still gets capture, refund and a reconciliation error. The robust fix is in recovery: commit the stock first and void the authorization if that fails, which costs nothing, instead of capturing and refunding. The payment service's own in-progress window is still 15 minutes; it only matters if the payment service itself died mid-request.
 - **No reconciliation job.** Orders left by an unknown outcome are resolved only when the client retries with the same key. Nothing sweeps them.
-- **A retry within 15 minutes of a failure gets 409.** Safe (no duplicate processing) but unfriendly. A known failure could release the key immediately; only an unknown outcome needs to hold it.
+- **A retry within 5 minutes of a failure gets 409.** Safe (no duplicate processing) but unfriendly. A known failure could release the key immediately; only an unknown outcome needs to hold it.
 - **The payment provider is simulated** (`MockPaymentProvider`), with its own idempotent operations table. A real provider adds webhooks and asynchronous outcomes.
 - **Unit tests cover only the order flow.** Payment, inventory and user services are covered by the end-to-end run, not by their own tests.
 - **Synchronous calls:** payment latency is the user's latency, up to the 15-second timeout, and there is no circuit breaker yet.

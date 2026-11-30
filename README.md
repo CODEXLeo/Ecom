@@ -124,15 +124,17 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 | Service | Tests |
 |---|---|
 | `identity-service` | 135: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
-| `order-service` | 10 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below) |
+| `order-service` | 11 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below), and `TimeoutOrderingTest`, which guards a timing rule between order and product service |
 | other services | none yet; their startup is covered by the end-to-end run below |
 
 `OrderServiceImplTest` mocks only the product, inventory and payment clients and the idempotency store. Everything else is real: the coordinators the service delegates to, the `Order` entity, the mapper and the JSON mapper, with the repository as an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
 
 - COD; online payment success; replay of a completed key
 - payment declined (order cancelled, stock released); reservation rejected for a later item (earlier reservations released)
-- authorization timeout and capture timeout (outcome unknown, so nothing is cancelled, released or refunded); retry after an authorization timeout (the same order is resumed with the same payment key, with no second reservation; in the running system this happens once the first attempt's idempotency record expires after 15 minutes, and a retry before that gets 409)
+- authorization timeout and capture timeout (outcome unknown, so nothing is cancelled, released or refunded); retry after an authorization timeout (the same order is resumed with the same payment key, with no second reservation; in the running system this happens once the first attempt's idempotency record expires after 5 minutes, and a retry before that gets 409); retry after the stock reservations have already expired (captured, then refunded, order flagged for reconciliation)
 - stock commit failing after capture (refund attempted, reconciliation error), including when the refund also fails
+
+`TimeoutOrderingTest` reads `config-repo` and fails the build unless a failed attempt's idempotency record (`idempotency.record-ttl`, 5 minutes) expires before a stock reservation (`inventory.reservation.duration`, 10 minutes). The other way round, every retry after a payment timeout would find its stock already returned and end in a refund; that was the configuration until the test was written.
 
 To check that the tests catch real mistakes, three deliberate bugs were put into the service in turn: compensating on an unknown outcome, skipping the stock release on a decline, and skipping the refund. Each one made the matching tests fail. The payment service and the inventory side in product-service have no unit tests yet.
 
@@ -143,7 +145,6 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds a
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Known issue: a stock reservation is held 10 minutes, but a failed attempt's idempotency key blocks retries for 15, so recovery of a timed-out online payment finds its stock already released and ends in a refund. Found by reading the configuration; see [docs/interview.md](docs/interview.md#known-weaknesses-say-them-before-they-are-found) for the fixes.
 - Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; then splitting `PaymentServiceImpl` (about 1,200 lines), once tests protect it as they protect the order flow.
 
 ## Licence

@@ -313,6 +313,39 @@ class OrderServiceImplTest {
     }
 
     @Test
+    @DisplayName("Retry after the reservations expired: payment captured then refunded, order flagged")
+    void retryAfterReservationsExpiredRefundsAndFlagsReconciliation() {
+        // What TimeoutOrderingTest prevents: the retry arrives after product-service has
+        // already returned the stock of the abandoned reservations.
+        when(paymentClient.authorize(any(), anyString()))
+                .thenThrow(new DownstreamServiceException("Payment Service timed out"))
+                .thenAnswer(inv -> authorized(inv.getArgument(0)));
+        when(paymentClient.capture(eq(PAYMENT_ID), anyString()))
+                .thenAnswer(inv -> payment(storedOrderId(), "CAPTURED"));
+        when(paymentClient.refund(eq(PAYMENT_ID), anyString()))
+                .thenAnswer(inv -> payment(storedOrderId(), "REFUNDED"));
+        assertThatThrownBy(() -> service.createOrder(twoItemCardRequest(), KEY))
+                .isInstanceOf(DownstreamServiceException.class);
+        UUID orderId = storedOrderId();
+
+        when(inventoryClient.commit(any()))
+                .thenAnswer(inv -> inventoryOp(inv.getArgument(0), "EXPIRED"));
+
+        assertThatThrownBy(() -> service.createOrder(twoItemCardRequest(), KEY))
+                .isInstanceOf(DownstreamServiceException.class)
+                .hasMessageContaining("during order recovery")
+                .hasMessageContaining("requires reconciliation");
+
+        verify(paymentClient).refund(PAYMENT_ID,
+                "order:" + orderId + ":payment:refund-after-inventory-failure");
+        Order order = storedOrder();
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PLACED);
+        assertThat(order.getPaymentStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        verify(inventoryClient, never()).release(any());
+        verify(idempotencyService, never()).complete(any(), any(), any(), anyInt(), any());
+    }
+
+    @Test
     @DisplayName("Capture timeout: order stays AUTHORIZED, no void, no refund, no stock release")
     void captureTimeoutLeavesOrderForReconciliation() {
         when(paymentClient.authorize(any(), anyString()))
