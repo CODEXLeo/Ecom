@@ -17,19 +17,41 @@ GATEWAY="${API_GATEWAY_URL:-https://localhost:8442}"
 JAR="$(mktemp)"
 trap 'rm -f "$JAR"' EXIT
 
-echo "Waiting for the gateway at ${GATEWAY} (the first start takes a few minutes) ..."
-for attempt in $(seq 1 90); do
-    status="$(curl -k -s -o /dev/null -w '%{http_code}' "${GATEWAY}/api/v1/products" || true)"
-    if [[ "$status" == "200" ]]; then
-        break
-    fi
-    if [[ "$attempt" == "90" ]]; then
-        echo "The gateway did not answer 200 (last status: ${status}). See: docker compose logs api-gateway" >&2
-        exit 1
-    fi
-    sleep 5
+EUREKA="${EUREKA_URL:-http://localhost:8761}"
+
+# Polls until the command succeeds; gives up after about 7 minutes in total.
+DEADLINE=$((SECONDS + 420))
+wait_until() {
+    local description="$1"; shift
+    until "$@"; do
+        if (( SECONDS >= DEADLINE )); then
+            echo "Timed out waiting for ${description}. See: docker compose ps; docker compose logs" >&2
+            exit 1
+        fi
+        sleep 3
+    done
+}
+eureka_up() {
+    # Read the whole reply first: with pipefail, curl | grep -q can fail after a match.
+    local body
+    body="$(curl -s "${EUREKA}/eureka/apps/$1" || true)"
+    [[ "$body" == *'<status>UP</status>'* || "$body" == *'"status":"UP"'* ]]
+}
+gateway_ok() { [[ "$(curl -k -s -o /dev/null -w '%{http_code}' "${GATEWAY}$1" || true)" == "200" ]]; }
+
+# The gateway answering is not enough: each request is routed through service discovery,
+# and a service that is not registered yet makes the gateway (or order-service) return 503.
+echo "Waiting for every service to register with Eureka (the first start takes a few minutes) ..."
+for app in user-service product-service payment-service order-service api-gateway; do
+    wait_until "${app} to be UP in Eureka" eureka_up "${app}"
+    echo "  ${app} is UP"
 done
-echo "Gateway is up."
+wait_until "the gateway to reach product-service" gateway_ok /api/v1/products
+wait_until "the gateway to reach user-service" gateway_ok /api/v1/auth/csrf
+# Callers refresh their copy of the registry every 5 s and their load-balancer cache every 5 s
+# (config-repo/application-dev.properties), so order-service may not see its peers yet.
+sleep 10
+echo "All services are up and routable."
 
 # user-service protects POST requests with a CSRF token from a cookie, as the e2e script does.
 curl -k -sS -b "$JAR" -c "$JAR" "${GATEWAY}/api/v1/auth/csrf" -o /dev/null
