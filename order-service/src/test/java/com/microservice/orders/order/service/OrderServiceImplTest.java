@@ -131,18 +131,25 @@ class OrderServiceImplTest {
 
         objectMapper = JsonMapper.builder().build();
 
+        // The real collaborators, wired as Spring wires them; only the remote clients,
+        // the idempotency store and the repository are test doubles.
+        OrderProperties orderProperties = new OrderProperties(50, 100, 128);
+        OrderTransactions transactions =
+                new OrderTransactions(orderRepository, new OrderMapper(), transactionManager);
+        InventoryCoordinator inventory = new InventoryCoordinator(inventoryClient);
+        PaymentCoordinator payment = new PaymentCoordinator(paymentClient, transactions);
+
         service = new OrderServiceImpl(
                 currentUser,
-                productClient,
-                inventoryClient,
-                paymentClient,
-                orderRepository,
-                new OrderMapper(),
+                new OrderItemResolver(productClient, orderProperties),
+                inventory,
+                payment,
+                transactions,
+                new OrderRecovery(transactions, inventory, payment),
                 idempotencyService,
                 new RequestHashService(objectMapper),
-                new OrderProperties(50, 100, 128),
-                objectMapper,
-                transactionManager);
+                orderProperties,
+                objectMapper);
     }
 
     // ------------------------------------------------------------------ happy paths

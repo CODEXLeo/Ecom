@@ -79,6 +79,8 @@ sequenceDiagram
 
 Order states: `PENDING`, `PLACED`, `CONFIRMED`, `PROCESSING`, `SHIPPED`, `DELIVERED`, `CANCELLED`. Payment states: `NOT_REQUIRED`, `PENDING`, `AUTHORIZED`, `CAPTURED`, `FAILED`, `VOIDED`, `REFUNDED`. Reservation states: `RESERVED`, `COMMITTED`, `RELEASED`, `EXPIRED`.
 
+In the code, `OrderServiceImpl` holds this sequence and the decision at each outcome; the mechanics are in `InventoryCoordinator` (reserve, commit, release), `PaymentCoordinator` (authorize, capture, refund, void), `OrderTransactions` (each database change in its own short transaction, so no row lock is held across a network call) and `OrderRecovery` (resuming an order that a retry finds part-way).
+
 ## Design decisions and trade-offs
 
 - **Synchronous calls with careful failure handling, not events.** The order service calls product, inventory and payment through OpenFeign clients, each with its own mutual-TLS and timeout configuration, and handles every outcome explicitly. It is easier to follow and test than a saga over a message broker; the cost is that a slow payment provider holds the request. An outbox with events would be the next step at scale.
@@ -125,7 +127,7 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 | `order-service` | 10 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below) |
 | other services | none yet; their startup is covered by the end-to-end run below |
 
-`OrderServiceImplTest` mocks the product, inventory and payment clients and the idempotency store. The `Order` entity, the mapper and the JSON mapper are real, and the repository is an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
+`OrderServiceImplTest` mocks only the product, inventory and payment clients and the idempotency store. Everything else is real: the coordinators the service delegates to, the `Order` entity, the mapper and the JSON mapper, with the repository as an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
 
 - COD; online payment success; replay of a completed key
 - payment declined (order cancelled, stock released); reservation rejected for a later item (earlier reservations released)
@@ -141,7 +143,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds a
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; splitting the largest service classes.
+- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; then splitting `PaymentServiceImpl` (about 1,200 lines), once tests protect it as they protect the order flow.
 
 ## Licence
 
