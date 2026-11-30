@@ -131,7 +131,7 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 
 - COD; online payment success; replay of a completed key
 - payment declined (order cancelled, stock released); reservation rejected for a later item (earlier reservations released)
-- authorization timeout and capture timeout (outcome unknown, so nothing is cancelled, released or refunded); retry after an authorization timeout (the same order is resumed with the same payment key, with no second reservation)
+- authorization timeout and capture timeout (outcome unknown, so nothing is cancelled, released or refunded); retry after an authorization timeout (the same order is resumed with the same payment key, with no second reservation; in the running system this happens once the first attempt's idempotency record expires after 15 minutes, and a retry before that gets 409)
 - stock commit failing after capture (refund attempted, reconciliation error), including when the refund also fails
 
 To check that the tests catch real mistakes, three deliberate bugs were put into the service in turn: compensating on an unknown outcome, skipping the stock release on a decline, and skipping the refund. Each one made the matching tests fail. The payment service and the inventory side in product-service have no unit tests yet.
@@ -143,6 +143,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds a
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
+- Known issue: a stock reservation is held 10 minutes, but a failed attempt's idempotency key blocks retries for 15, so recovery of a timed-out online payment finds its stock already released and ends in a refund. Found by reading the configuration; see [docs/interview.md](docs/interview.md#known-weaknesses-say-them-before-they-are-found) for the fixes.
 - Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; then splitting `PaymentServiceImpl` (about 1,200 lines), once tests protect it as they protect the order flow.
 
 ## Licence
