@@ -55,10 +55,15 @@ services:
       - mysql-data:/var/lib/mysql
       - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      # 127.0.0.1 forces TCP. "localhost" uses the socket, which also answers during the
+      # first-start init phase, when the server accepts no network connections yet.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s
       timeout: 5s
       retries: 30
+      # The first start initialises the data directory, then restarts: over 150 s on Docker
+      # Desktop. Failures during start_period do not count; the first success ends it.
+      start_period: 180s
 
   config-server:
     <<: *java-service
@@ -95,6 +100,8 @@ services:
       dockerfile: docker/Dockerfile
       args: { SERVICE: discovery-server }
     environment:
+      # Serve new registrations at once instead of from the 30 s read-only cache (dev only).
+      EUREKA_SERVER_USEREADONLYRESPONSECACHE: "false"
       JAVA_TOOL_OPTIONS: -Xmx256m
     ports:
       - "8761:8761"

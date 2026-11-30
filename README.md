@@ -85,6 +85,7 @@ Order states: `PENDING`, `PLACED`, `CONFIRMED`, `PROCESSING`, `SHIPPED`, `DELIVE
 - **Authorise, then capture.** Money is only captured once stock is reserved, so most failures can be undone by voiding an authorisation instead of refunding a charge.
 - **Never guess after a timeout.** Releasing stock or refunding after a timeout could oversell or refund a payment that never happened; the order is left for reconciliation instead.
 - **JWT checked at every hop.** The gateway rejects bad tokens early, but each service validates again, so a request that bypasses the gateway is still refused.
+- **Flyway owns the schema; Hibernate only checks it.** Each service with a database has versioned migrations in `src/main/resources/db/migration` (`V1__init.sql` is the schema the entities need). Hibernate runs with `ddl-auto=validate`, so an entity that no longer matches the tables stops the service at startup instead of drifting silently. CI applies the migrations to an empty database on every push. A schema change is a new `V2__...` file, never an edit to an applied one.
 
 ## Running it locally
 
@@ -106,7 +107,7 @@ The gateway is at `https://localhost:8442`; Eureka's dashboard at `http://localh
 What `docker compose up` does:
 
 - **certs**: a one-off container generates a development certificate authority, one certificate per service (CN = service name, valid for the container name and `localhost`), a truststore and the RS256 key pair for JWTs, into a Docker volume. `docker compose down -v` removes them, and the database, for a clean start.
-- **mysql**: one MySQL 8.4 server with a database per service.
+- **mysql**: one MySQL 8.4 server with a database per service. Each service creates its own tables with Flyway when it starts.
 - **config-server**: serves the files in `config-repo/` (Spring Cloud Config's `native` mode) instead of the separate configuration repository it reads over SSH outside Docker.
 - **discovery-server**, then the four services with the `dev` profile, then **api-gateway**. Every JVM trusts the development CA, as `mkcert -install` does on a developer machine.
 
@@ -140,7 +141,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds a
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; database migrations with Flyway instead of `ddl-auto=update`; splitting the largest service classes.
+- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; splitting the largest service classes.
 
 ## Licence
 
