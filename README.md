@@ -125,6 +125,7 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 |---|---|
 | `identity-service` | 135: unit, repository, security, and controller integration tests with Testcontainers (MySQL, Redis) |
 | `order-service` | 11 unit tests for the checkout flow in `OrderServiceImplTest`, one per payment and inventory outcome (see below), and `TimeoutOrderingTest`, which guards a timing rule between order and product service |
+| `payment-service` | 96: `PaymentStateMachineImplTest` checks all 36 (from, to) status pairs against an independently written table (76 cases); `PaymentServiceImplTest` has 20 tests for authorize, capture, void, refund and lookup (see below) |
 | other services | none yet; their startup is covered by the end-to-end run below |
 
 `OrderServiceImplTest` mocks only the product, inventory and payment clients and the idempotency store. Everything else is real: the coordinators the service delegates to, the `Order` entity, the mapper and the JSON mapper, with the repository as an in-memory map, so every state change goes through the real entity rules. Each test checks the final order state, which compensations ran, which must not run, and whether the idempotency key was completed:
@@ -136,7 +137,17 @@ Manual end-to-end checks are shell scripts: `test-full-system-e2e.sh` at the roo
 
 `TimeoutOrderingTest` reads `config-repo` and fails the build unless a failed attempt's idempotency record (`idempotency.record-ttl`, 5 minutes) expires before a stock reservation (`inventory.reservation.duration`, 10 minutes). The other way round, every retry after a payment timeout would find its stock already returned and end in a refund; that was the configuration until the test was written.
 
-To check that the tests catch real mistakes, three deliberate bugs were put into the service in turn: compensating on an unknown outcome, skipping the stock release on a decline, and skipping the refund. Each one made the matching tests fail. The payment service and the inventory side in product-service have no unit tests yet.
+To check that the tests catch real mistakes, three deliberate bugs were put into the service in turn: compensating on an unknown outcome, skipping the stock release on a decline, and skipping the refund. Each one made the matching tests fail.
+
+`PaymentServiceImplTest` mocks only the payment provider. The payments table is an in-memory map, and the idempotency store is an in-memory fake with the same rules as `IdempotencyServiceImpl` (same key and request replays, same key with a different request conflicts, an unfinished attempt blocks until it expires). The entity, state machine, mapper, JSON mapper and request hashing are real. The tests cover:
+
+- authorize: success; replay without a second provider call; same key with a different amount (conflict); a second request while the first is unfinished; a known decline (FAILED, replayed); a provider timeout (payment stays `PENDING`, key left unfinished); retry after a timeout (same payment, same provider key); provider success without a payment ID (not trusted); one payment per order; COD, zero amount and bad keys refused before anything is stored
+- capture, void and refund from the right states; a capture replay reaches the provider once; a provider rejection is stored as 502 and replayed; capture of a never-authorized payment is refused before the provider
+- lookup: another user's payment is "not found"
+
+The same planted-bug check was run here. Switching off idempotency replay made the two capture replay tests fail, but every authorize test still passed: the payment ID is derived from user and key, so an existing payment is returned without calling the provider, and the entity refuses to capture twice. Not storing a provider rejection, and trusting a provider success without a payment ID, each made the matching test fail. The first state-machine test also found a latent bug: the transition table was built with `Map.copyOf`, whose `get(null)` throws, so the method's own null check could never run. A payment's status is `NOT NULL` in the database, so it could not happen in practice; the method now returns `false` for a null status, and a test pins it.
+
+The inventory side in product-service has no unit tests yet.
 
 End to end: `docker/smoke-test.sh` starts from an empty database and runs `test-full-system-e2e.sh` through the gateway: 32 checks, covering login and gateway cookies, role boundaries, a full checkout (order `CONFIRMED`, payment `CAPTURED`, stock reduced), idempotent replay and key conflict, internal APIs blocked at the gateway, and order lifecycle rules. All 32 pass against the Docker setup (2026-11-29).
 
@@ -145,8 +156,8 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request. It builds a
 ## Status and roadmap
 
 - `identity-service` is the earlier standalone authentication service (port 8081, Redis refresh tokens). It does not register with Eureka and the gateway does not route to it; `user-service` now does authentication.
-- Next: tests for the payment service and the inventory reservations, plus a Testcontainers integration test for the order flow; then splitting `PaymentServiceImpl` (about 1,200 lines), once tests protect it as they protect the order flow.
+- Next: tests for the inventory reservations and a Testcontainers integration test for the order flow; then splitting `PaymentServiceImpl` (about 1,200 lines), now that tests protect it as they protect the order flow.
 
 ## Licence
 
-No licence has been chosen yet.
+MIT, see [LICENSE](LICENSE).

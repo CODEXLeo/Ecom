@@ -10,7 +10,7 @@
 2. **Approach.** Authorize, then capture. Stock is reserved first, the payment is captured only after that, and the stock is committed last. Every call carries an idempotency key derived from the order, so a retry repeats the same operation instead of a new one.
 3. **The rule that shapes everything.** A *known* failure is undone; an *unknown* outcome is not. A decline cancels the order and releases the stock. A timeout leaves the order as it is, for a retry or for reconciliation, because releasing stock that was paid for is worse than holding it.
 4. **Security.** RS256 JWTs in `__Host-` cookies with CSRF protection, checked at the gateway and again in every service. Service-to-service calls use mutual TLS, and the internal endpoints (reserve stock, authorize payment) accept only the order service's certificate.
-5. **Proof.** 11 unit tests, one per payment and stock outcome, each checking the final state, which compensations ran and which must not. To show the tests catch real mistakes I planted three bugs, and each made the matching tests fail. CI then builds every service and runs the full system on a clean Linux machine.
+5. **Proof.** 11 unit tests, one per payment and stock outcome, each checking the final state, which compensations ran and which must not; 96 more in the payment service. To show the tests catch real mistakes I planted bugs in both services, and each made the matching tests fail. CI then builds every service and runs the full system on a clean Linux machine.
 6. **Honesty.** Making it reproducible found three bugs that never showed on my laptop, and checking these notes against the code found a design flaw in how two timeouts interact. I proved it with a test, fixed it, and the test now guards it in CI. All four are below.
 
 ## Numbers
@@ -20,7 +20,7 @@
 | Stack | Java 25, Spring Boot 4.1, Spring Cloud 2025.1 (Gateway, Config, Eureka, OpenFeign), MySQL 8.4, Flyway |
 | Services | gateway, user, product (with inventory), order, payment; config server; discovery server |
 | Size (main classes) | order 80, user 52, payment 51, product 35, gateway 5 |
-| Tests | order: 11 checkout-outcome unit tests and a cross-service timing guard; identity-service (the earlier auth service): 135; end to end: 32 checks |
+| Tests | order: 11 checkout-outcome unit tests and a cross-service timing guard; payment: 96 (all 36 status transitions, 20 service tests); identity-service (the earlier auth service): 135; end to end: 32 checks |
 | CI | GitHub Actions: build and test every service on JDK 25, then `docker compose up` and the 32 checks from an empty database |
 | Timeouts (dev) | product: connect 5 s, read 10 s; payment: connect 5 s, read 15 s; gateway response 30 s |
 | Reservations | held 10 minutes; an expiry job runs every 60 s and returns expired stock |
@@ -73,6 +73,8 @@ Flyway owns the schema in versioned files, so every database, including CI's emp
 **How do you know the tests test anything?**
 I planted bugs: compensating on an unknown outcome, skipping the stock release on a decline, skipping the refund. Each made the matching tests fail (3, 1 and 2). After splitting `OrderServiceImpl` into an orchestrator and coordinators I ran the same bugs against the new structure and got the same failures, which is how I know the refactor kept the behaviour.
 
+In the payment service I planted three more. Switching off idempotency replay failed the two capture replay tests, but no authorize test: authorize cannot double charge even without idempotency, because the payment ID is derived from user and key and an existing payment is returned without calling the provider, and the entity refuses to capture twice. That is defence in depth, shown by an experiment. Not storing a provider rejection, and trusting a provider success without a payment ID, each failed exactly the test I predicted. The first test I wrote there also found a latent bug: the transition table was a `Map.copyOf`, whose `get(null)` throws, so the method's own null check never ran. The status column is `NOT NULL`, so it could not happen yet, but the method broke its contract; I fixed it and a test pins it.
+
 **What was the hardest bug?**
 Three, all found by making the project run anywhere other than my laptop:
 - **MySQL's healthcheck lied.** On first start the MySQL image runs a temporary server, with networking off, to run the init scripts. The healthcheck pinged `localhost`, which uses the socket, so it passed against that temporary server. Compose started the services, they connected over TCP while MySQL restarted, crashed and came back through `restart: on-failure`. Pinging `127.0.0.1` forces TCP; first start on Docker Desktop then took over 150 seconds, so it also needed a `start_period`. Evidence: the log shows the temporary server on `port: 0`.
@@ -83,12 +85,12 @@ And one I found by reading my own configuration:
 - **Two timeouts in the wrong order.** Stock reservations were held 10 minutes; a failed attempt's idempotency record blocked retries for 15. So after a payment timeout, by the time a retry was allowed to resume the order, product-service had already returned its stock: recovery captured the money, could not commit the stock, refunded, and failed the order. Nothing was lost, but that order could never succeed. The settings live in two different services, so no single test could see both. I wrote `TimeoutOrderingTest`, which reads both from `config-repo` and failed on the old values with a message naming the two settings, then shortened the window to 5 minutes. A unit test shows what the guard prevents: a retry whose reservations have expired ends in capture, refund and a reconciliation error.
 
 **Why is `PaymentServiceImpl` still about 1,200 lines?**
-Because it has no unit tests yet. I split `OrderServiceImpl` only after the outcome tests were in place and proven to catch bugs; splitting the payment service without that net would be a refactor I could not check. Tests first, then the split.
+Because the tests came first. I split `OrderServiceImpl` only after the outcome tests were in place and proven to catch bugs. The payment service now has that net too (96 tests, checked with planted bugs), so splitting it is the next step, with the tests showing the behaviour stayed the same.
 
 **What would you do next?**
 - A reconciliation job that finds orders stuck in `PLACED` and resolves them against the payment service.
 - In recovery, commit the stock before capturing, so expired stock leads to a free void instead of a refund.
-- Unit tests for the payment service and the inventory reservations, then split `PaymentServiceImpl`.
+- Unit tests for the inventory reservations; split `PaymentServiceImpl` behind its new tests.
 - A Testcontainers integration test for the order flow against real MySQL.
 - An outbox with events, so a slow payment provider no longer holds the request; a circuit breaker on the payment client in the meantime.
 
@@ -98,7 +100,7 @@ Because it has no unit tests yet. I split `OrderServiceImpl` only after the outc
 - **No reconciliation job.** Orders left by an unknown outcome are resolved only when the client retries with the same key. Nothing sweeps them.
 - **A retry within 5 minutes of a failure gets 409.** Safe (no duplicate processing) but unfriendly. A known failure could release the key immediately; only an unknown outcome needs to hold it.
 - **The payment provider is simulated** (`MockPaymentProvider`), with its own idempotent operations table. A real provider adds webhooks and asynchronous outcomes.
-- **Unit tests cover only the order flow.** Payment, inventory and user services are covered by the end-to-end run, not by their own tests.
+- **Unit tests cover the order flow and the payment service.** Inventory and user services are covered by the end-to-end run, not by their own tests.
 - **Synchronous calls:** payment latency is the user's latency, up to the 15-second timeout, and there is no circuit breaker yet.
 - **The 10 unit tests mock the remote clients**, so they prove the order service's decisions, not the other services' behaviour. The end-to-end run covers the real calls (checkout, security boundaries, idempotent replay, lifecycle rules), but not timeouts or partial failures.
 - **Development setup only:** one MySQL server holding all four databases, generated certificates, and discovery timings tuned for fast starts. Production would need its own values for all three.
