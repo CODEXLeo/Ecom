@@ -78,6 +78,12 @@ public class PaymentStateMachineImpl implements PaymentStateMachine {
             PaymentStatus target
     ) {
 
+        // Map.copyOf returns an immutable map whose get(null) throws
+        // NullPointerException, so a missing status is checked here.
+        if (current == null || target == null) {
+            return false;
+        }
+
         Set<PaymentStatus> allowed =
                 transitions.get(current);
 
